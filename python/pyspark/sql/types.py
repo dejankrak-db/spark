@@ -2259,9 +2259,10 @@ class FileType(DataType):
 
     # Physical field names, in the order of ``org.apache.spark.sql.types.FileType.FIELDS`` on the
     # JVM. Other code also names these fields or relies on their order: ``_file_ref_dict``,
-    # ``to_arrow_type`` and ``is_file_ref`` in pyspark.sql.pandas.types, the FILE converters in
-    # pyspark.sql.conversion and pyspark.sql.pandas.types, and ``fromInternal`` and
-    # ``toInternal`` below. A change to the layout must update them together.
+    # ``to_arrow_type``, ``is_file_ref`` and ``_file_ref_mode`` in pyspark.sql.pandas.types, the
+    # FILE converters in pyspark.sql.conversion and pyspark.sql.pandas.types, ``fromInternal`` and
+    # ``toInternal`` below, the FileType branch of ``_make_type_verifier``, and the FileRef class.
+    # A change to the layout must update them together.
     FIELDS = ("uri", "offset", "size", "content_type", "checksum", "inline")
 
     @classmethod
@@ -2607,7 +2608,9 @@ class FileRef:
         self.content_type = content_type
         self.checksum = checksum
         # Internal: the bytes of the file, when the value stores them instead of naming a file.
-        self._inline = _inline
+        # A bytearray (classic collect with spark.sql.execution.pyspark.binaryAsBytes=false) is
+        # stored as bytes, so the value stays hashable.
+        self._inline = bytes(_inline) if isinstance(_inline, bytearray) else _inline
 
     def __repr__(self) -> str:
         # Omit _inline, which can be large or binary; __eq__ and __hash__ still use it.

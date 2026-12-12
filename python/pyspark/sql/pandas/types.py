@@ -144,9 +144,16 @@ def _first_present_position(is_present: Callable[[Any], Any], values: Any) -> Op
 def _file_ref_column_positions(pdf: "PandasDataFrameLike") -> List[int]:
     """
     The positions of the columns of a pandas DataFrame whose first non-missing value is a
-    :class:`FileRef`. Only an object column, or a categorical column through its categories, can
-    hold one, so the other columns are skipped. Positions are used because the labels of a frame
-    need not be unique or strings.
+    :class:`FileRef`. Only a numpy or sparse object column, or a categorical column through its
+    categories, can hold one. The dtype is tested before the column is built, so the other
+    columns, including extension dtypes such as ``string[pyarrow]``, period and interval, are
+    never read. Positions are used because the labels of a frame need not be unique or strings.
+
+    Cost: on a frame without FileRef values, each object column is read up to its first present
+    value, so an all-missing column is read in full, in vectorized slices of growing size (about
+    7 ns per leading missing row). Only detecting FileRef columns after PyArrow's own inference
+    rejects the frame or a column would avoid that read, at the cost of handling that failure and
+    inferring again. The read is accepted.
     """
     import pandas as pd
 
@@ -154,14 +161,14 @@ def _file_ref_column_positions(pdf: "PandasDataFrameLike") -> List[int]:
     if len(pdf) == 0:
         return positions
     for i, dtype in enumerate(pdf.dtypes):
-        col = pdf.iloc[:, i]
         if isinstance(dtype, pd.CategoricalDtype):
+            col = pdf.iloc[:, i]
             codes = col.cat.codes.to_numpy()
             first = _first_present_position(lambda c: c >= 0, codes)
             if first is not None and isinstance(col.cat.categories[codes[first]], FileRef):
                 positions.append(i)
-        elif dtype.kind == "O":
-            values = col.to_numpy()
+        elif pd.api.types.is_object_dtype(dtype):
+            values = pdf.iloc[:, i].to_numpy()
             first = _first_present_position(lambda v: ~pd.isna(v), values)
             if first is not None and isinstance(values[first], FileRef):
                 positions.append(i)
@@ -1512,8 +1519,8 @@ def _create_converter_to_pandas(
 
             def to_int(value: Any) -> Optional[int]:
                 # Without integer_object_nulls, pandas gives an int64 field that has nulls as a
-                # float: 5.0 for 5, and None for null. toPandas does not set the option, and the
-                # worker sets it only on PyArrow 13 and later.
+                # float: 5.0 for 5, and None for null. toPandas does not set the option; the
+                # worker's Arrow-to-pandas route does.
                 return None if value is None else int(value)
 
             def convert_file_ref(value: Any) -> Any:

@@ -969,9 +969,10 @@ class SparkConversionMixin:
             if infer_pandas_dict_as_map:
                 spark_type: Union[MapType, DataType]
                 for i, (name, field) in enumerate(zip(schema, arrow_schema)):
-                    # A FileRef column is a struct in the Arrow schema, which would be read as
-                    # a map below. Substitute FileType() so the converters stay on the FileType
-                    # path.
+                    # The Arrow type inferred for a detected FileRef column is null, because the
+                    # schema comes from a copy in which that column is all None. It would map to
+                    # NullType, which cannot hold the FileRef values the batches are built from,
+                    # so FileType() is substituted to send the column to the FILE converters.
                     if i in file_ref_columns:
                         struct.add(name, FileType(), nullable=True)
                         continue
@@ -991,8 +992,10 @@ class SparkConversionMixin:
                     struct.add(name, spark_type, nullable=field.nullable)
             else:
                 for i, (name, field) in enumerate(zip(schema, arrow_schema)):
-                    # Substitute FileType() so the converters dispatch to the FILE arm instead
-                    # of treating the column as a plain struct.
+                    # The Arrow type inferred for a detected FileRef column is null, because the
+                    # schema comes from a copy in which that column is all None. It would map to
+                    # NullType, which cannot hold the FileRef values the batches are built from,
+                    # so FileType() is substituted to send the column to the FILE converters.
                     if i in file_ref_columns:
                         struct.add(name, FileType(), nullable=True)
                         continue

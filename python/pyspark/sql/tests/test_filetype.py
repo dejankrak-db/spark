@@ -168,8 +168,17 @@ class FileRefTests(PySparkErrorTestUtils, unittest.TestCase):
         self.assertEqual(FileType().fromInternal(Row(*values)), expected)
         self.assertEqual(FileType().fromInternal(list(values)), expected)
 
+    def test_from_internal_bytearray_inline_is_hashable(self):
+        # The classic pickle path delivers inline bytes as a bytearray under
+        # spark.sql.execution.pyspark.binaryAsBytes=false.
+        ref = FileType().fromInternal((None, None, 1, None, None, bytearray(b"x")))
+        expected = FileRef(None, None, 1, None, None, b"x")
+        self.assertEqual(ref, expected)
+        self.assertEqual(hash(ref), hash(expected))
+        self.assertIsInstance(ref._inline, bytes)
+
     def test_from_internal_accepts_dict(self):
-        # The Arrow code paths deliver structs as dicts.
+        # A direct caller of fromInternal may pass a dict keyed by field name.
         ref = FileType.external().fromInternal(
             {
                 "uri": "/a.pdf",
@@ -876,6 +885,45 @@ class FileTypeValueTestsMixin:
             self.assertEqual(df.schema["cat"].dataType, StringType())
             self.assertFalse(any(isinstance(f.dataType, FileType) for f in df.schema.fields))
             self.assertEqual(df.count(), 3)
+
+    @unittest.skipIf(
+        not have_pandas or not have_pyarrow,
+        pandas_requirement_message or pyarrow_requirement_message,
+    )
+    def test_file_ref_column_detection_skips_extension_dtypes(self):
+        import pandas as pd
+
+        from pyspark.sql.pandas.types import _file_ref_column_positions
+
+        ref = FileRef("/a.pdf")
+        pdf = pd.DataFrame(
+            {
+                "s": pd.array(["a", None, "c"], dtype="string[pyarrow]"),
+                "p": pd.period_range("2020-01-01", periods=3, freq="D"),
+                "i": pd.interval_range(0, 3),
+                "n": pd.array([1, None, 3], dtype="Int64"),
+                "o": [None, ref, None],
+                "c": pd.Categorical([None, ref, ref]),
+                "sp": pd.arrays.SparseArray([None, ref, None], dtype=pd.SparseDtype(object)),
+            }
+        )
+        # Fail if a column of an extension dtype is converted to a numpy array: it cannot hold a
+        # FileRef, so detection must decide from the dtype alone.
+        read = []
+        original = pd.Series.to_numpy
+
+        def spy(series, *args, **kwargs):
+            read.append(str(series.dtype))
+            return original(series, *args, **kwargs)
+
+        pd.Series.to_numpy = spy
+        try:
+            positions = _file_ref_column_positions(pdf)
+        finally:
+            pd.Series.to_numpy = original
+        self.assertEqual(positions, [4, 5, 6])
+        # Only the object, the categorical (through its codes) and the sparse object columns.
+        self.assertEqual(sorted(read), ["Sparse[object, nan]", "int8", "object"])
 
     @unittest.skipIf(
         not have_pandas or not have_pyarrow,

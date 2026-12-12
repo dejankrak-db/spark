@@ -31,6 +31,7 @@ import org.apache.spark.sql.catalyst.expressions.aggregate.V2Aggregator
 import org.apache.spark.sql.catalyst.expressions.objects.{Invoke, StaticInvoke}
 import org.apache.spark.sql.catalyst.plans.logical.{LocalRelation, LogicalPlan, SampleMethod}
 import org.apache.spark.sql.catalyst.types.DataTypeUtils.fromAttributes
+import org.apache.spark.sql.catalyst.util.TypeUtils
 import org.apache.spark.sql.connector.catalog.{FunctionCatalog, Identifier}
 import org.apache.spark.sql.connector.catalog.functions._
 import org.apache.spark.sql.connector.catalog.functions.ScalarFunction.MAGIC_METHOD_NAME
@@ -293,6 +294,10 @@ object V2ExpressionUtils extends SQLConfHelper with Logging {
         arguments.length,
         inputTypesLength)
     }
+
+    // The return type is checked here, so that it covers a scalar function whichever way it is
+    // invoked, such as through a magic method, and an aggregate function.
+    TypeUtils.checkNoQualifierInRegisteredRoutineReturnType(bound.resultType(), bound.name())
 
     bound match {
       case scalarFunc: ScalarFunction[_] =>

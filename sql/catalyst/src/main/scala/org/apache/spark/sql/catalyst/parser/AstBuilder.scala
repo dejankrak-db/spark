@@ -395,7 +395,7 @@ class AstBuilder extends DataTypeAstBuilder
     CompoundBody(buff.toSeq, label, isScope, handlers.toSeq, currentConditions)
   }
 
-  private def visitBeginEndCompoundBlockImpl(
+  protected def visitBeginEndCompoundBlockImpl(
       ctx: BeginEndCompoundBlockContext,
       parsingCtx: SqlScriptingParsingContext): CompoundBody = {
     val labelText =

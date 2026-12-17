@@ -56,6 +56,14 @@ spark_catalog	show_commands_db
 
 
 -- !query
+SHOW PROCEDURES IN show_commands_db
+-- !query schema
+struct<catalog:string,namespace:array<string>,schema:string,procedure_name:string>
+-- !query output
+
+
+
+-- !query
 USE default
 -- !query schema
 struct<>

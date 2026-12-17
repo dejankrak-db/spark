@@ -19,9 +19,6 @@ package org.apache.spark.sql.catalyst.analysis
 
 import java.util.concurrent.atomic.AtomicBoolean
 
-import scala.util.control.NonFatal
-
-import org.apache.spark.SparkThrowable
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.{FunctionIdentifier, SQLConfHelper}
@@ -36,8 +33,7 @@ import org.apache.spark.sql.connector.catalog.{
   CatalogPlugin,
   CatalogV2Util,
   Identifier,
-  LookupCatalog,
-  ProcedureCatalog
+  LookupCatalog
 }
 
 /**
@@ -124,7 +120,7 @@ class FunctionResolution(
   private def builtinFastPathSafe: Boolean =
     CatalogManager.isBuiltinFirstOnPath(sqlResolutionPathEntriesForAnalysis)
 
-  private def resolutionCandidates(nameParts: Seq[String]): Seq[Seq[String]] = {
+  private[analysis] def resolutionCandidates(nameParts: Seq[String]): Seq[Seq[String]] = {
     if (nameParts.size == 1) {
       // Built lazily so an early-returning consumer (built-in hit, routed direct-star owner walk)
       // skips concatenating the unused PATH suffix; consumers walk candidates in order.
@@ -913,69 +909,7 @@ class FunctionResolution(
     aggregator.toAggregateExpression(unresolvedFunc.isDistinct, unresolvedFunc.filter)
   }
 
-  /**
-   * Resolves [[UnresolvedProcedure]] for `CALL` / `DESCRIBE PROCEDURE` using the same multipart
-   * candidates as SQL functions and relations ([[resolutionCandidates]] /
-   * [[sqlResolutionPathEntriesForAnalysis]]). Catalogs that do not implement
-   * [[ProcedureCatalog]] are skipped for unqualified names; an explicitly catalog-qualified name
-   * that targets a non-[[ProcedureCatalog]] still raises
-   * [[QueryCompilationErrors.missingCatalogProceduresAbilityError]].
-   */
-  def resolveProcedure(unresolved: UnresolvedProcedure): LogicalPlan = {
-    val candidates = resolutionCandidates(unresolved.nameParts)
-    val skipCandidateFailures = unresolved.nameParts.length == 1
-    for (multipart <- candidates) {
-      val expandedOpt =
-        try {
-          Some(relationResolution.expandIdentifier(multipart))
-        } catch {
-          case NonFatal(_) => None
-        }
-      expandedOpt.foreach { expanded =>
-        CatalogAndIdentifier.unapply(expanded).foreach { case (catalog, ident) =>
-          catalog match {
-            case pc: ProcedureCatalog =>
-              try {
-                val procedure = pc.loadProcedure(ident)
-                // A null means the catalog has no such procedure. Treat it as a miss, so an
-                // unqualified name keeps searching PATH and a qualified one fails as unresolved.
-                if (procedure != null) {
-                  return ResolvedProcedure(pc, ident, procedure)
-                }
-              } catch {
-                // ProcedureCatalog has no standard "not found" exception type today. For
-                // unqualified names searched through PATH, treat candidate failures as misses and
-                // continue to the next entry (matching table/function PATH iteration semantics).
-                // Explicitly catalog-qualified names still preserve existing error behavior.
-                case _: AnalysisException if skipCandidateFailures =>
-                case _: SparkThrowable if skipCandidateFailures =>
-                case NonFatal(_) if skipCandidateFailures =>
-                case e: AnalysisException => throw e
-                case e: SparkThrowable => throw e
-                case NonFatal(e) =>
-                  val cause = e match {
-                    case ex: Exception => ex
-                    case th => new RuntimeException(th)
-                  }
-                  throw QueryCompilationErrors.failedToLoadRoutineError(
-                    catalog.name +: ident.asMultipartIdentifier,
-                    cause)
-              }
-            case _ =>
-              if (unresolved.nameParts.length > 1 &&
-                  catalogManager.isCatalogRegistered(unresolved.nameParts.head) &&
-                  catalog.name().equalsIgnoreCase(unresolved.nameParts.head)) {
-                throw QueryCompilationErrors.missingCatalogProceduresAbilityError(catalog)
-              }
-          }
-        }
-      }
-    }
-    throw QueryCompilationErrors.unresolvedRoutineError(
-      unresolved.nameParts,
-      sqlResolutionPathEntriesForAnalysis.map(toSQLId),
-      unresolved.origin)
-  }
+
 }
 
 /**

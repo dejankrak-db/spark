@@ -7,6 +7,7 @@ USE show_commands_db;
 SHOW CURRENT DATABASE;
 
 SHOW CURRENT SCHEMA;
+SHOW PROCEDURES IN show_commands_db;
 
 USE default;
 DROP DATABASE show_commands_db;

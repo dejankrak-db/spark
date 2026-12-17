@@ -27,13 +27,13 @@ import org.apache.spark.{SparkException, SparkNumberFormatException}
 import org.apache.spark.sql.{AnalysisException, Row}
 import org.apache.spark.sql.IntegratedUDFTestUtils.{registerTestUDF, shouldTestPythonUDFs, TestPythonUDF}
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.analysis.{ResolvedBoundProcedure, ResolvedProcedure}
+import org.apache.spark.sql.catalyst.analysis.{NoSuchNamespaceException, ResolvedBoundProcedure, ResolvedProcedure}
 import org.apache.spark.sql.catalyst.expressions.Literal
 import org.apache.spark.sql.catalyst.plans.logical.{Call, LocalRelation, LogicalPlan, Project}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.util.TypeUtils.toSQLId
 import org.apache.spark.sql.classic.Dataset
-import org.apache.spark.sql.connector.catalog.{BasicInMemoryTableCatalog, DefaultValue, Identifier, InMemoryCatalog}
+import org.apache.spark.sql.connector.catalog.{BasicInMemoryTableCatalog, DefaultValue, DelegatingCatalogExtension, Identifier, InMemoryCatalog, ProcedureCatalog}
 import org.apache.spark.sql.connector.catalog.procedures.{BoundProcedure, Procedure, ProcedureParameter, SimpleProcedure, UnboundProcedure}
 import org.apache.spark.sql.connector.catalog.procedures.ProcedureParameter.Mode
 import org.apache.spark.sql.connector.catalog.procedures.ProcedureParameter.Mode.{IN, INOUT, OUT}
@@ -865,6 +865,48 @@ class ProcedureSuite extends SharedSparkSession with BeforeAndAfter {
     }
   }
 
+  test("SHOW and DESCRIBE combine SQL and session connector procedures") {
+    withSQLConf(
+        SQLConf.V2_SESSION_CATALOG_IMPLEMENTATION.key -> classOf[ProcedureSessionCatalog].getName,
+        SQLConf.PATH_ENABLED.key -> "false",
+        SQLConf.SQL_SCRIPTING_ENABLED.key -> "true") {
+      spark.sessionState.catalogManager.reset()
+      try {
+        sql("CREATE PROCEDURE default.sqlproc() BEGIN END")
+        sql("CREATE SCHEMA v1_only")
+        sql("CREATE PROCEDURE v1_only.sqlproc() BEGIN END")
+        checkAnswer(sql("SHOW PROCEDURES IN spark_catalog.v1_only"),
+          Seq(Row("spark_catalog", Array("v1_only"), "v1_only", "sqlproc")))
+        checkAnswer(sql("SHOW PROCEDURES IN spark_catalog.default"),
+          Seq(Row("spark_catalog", Array("default"), "default", "connector_proc"),
+            Row("spark_catalog", Array("default"), "default", "sqlproc")))
+        checkAnswer(sql("SHOW PROCEDURES IN spark_catalog.connector_ns.child"),
+          Seq(Row("spark_catalog", Array("connector_ns", "child"), "child", "connector_proc")))
+        checkAnswer(sql("DESCRIBE PROCEDURE EXTENDED spark_catalog.default.connector_proc"),
+          Seq(Row("Procedure:   connector_proc"), Row("Description: session connector"),
+            Row("Parameters:  ()")))
+        sql("CREATE PROCEDURE default.connector_proc() BEGIN SELECT 200; END")
+        checkAnswer(sql("DESCRIBE PROCEDURE spark_catalog.default.connector_proc"),
+          Seq(Row("Procedure:   connector_proc"), Row("Description: session connector"),
+            Row("Parameters:  ()")))
+      } finally {
+        sql("DROP PROCEDURE IF EXISTS default.sqlproc")
+        sql("DROP PROCEDURE IF EXISTS default.connector_proc")
+        sql("DROP PROCEDURE IF EXISTS v1_only.sqlproc")
+        sql("DROP SCHEMA IF EXISTS v1_only")
+        spark.sessionState.catalogManager.reset()
+      }
+    }
+  }
+
+  test("SHOW CREATE rejects connector procedures without a SQL definition") {
+    catalog.createProcedure(Identifier.of(Array("ns"), "foo"), UnboundSum)
+    checkError(
+      exception = intercept[AnalysisException](sql("SHOW CREATE PROCEDURE cat.ns.foo")),
+      condition = "UNSUPPORTED_PROCEDURE_SHOW_CREATE",
+      parameters = Map.empty)
+  }
+
   test("default values with expressions") {
     catalog.createProcedure(Identifier.of(Array("ns"), "sum"), UnboundSumWithDefaultExpr)
     checkAnswer(sql("CALL cat.ns.sum(5)"), Row(9) :: Nil)
@@ -1536,6 +1578,40 @@ class ProcedureSuite extends SharedSparkSession with BeforeAndAfter {
     override def isDeterministic: Boolean = true
     override def parameters: Array[ProcedureParameter] = Array.empty
     override def call(input: InternalRow): java.util.Iterator[Scan] = Collections.emptyIterator
+  }
+}
+
+/** A session extension with connector procedures for namespace and fallback tests. */
+class ProcedureSessionCatalog extends DelegatingCatalogExtension with ProcedureCatalog {
+  private val connectorProcedure = new SimpleProcedure {
+    override def name: String = "connector_proc"
+    override def description: String = "session connector"
+    override def isDeterministic: Boolean = true
+    override def parameters: Array[ProcedureParameter] = Array.empty
+    override def call(input: InternalRow): java.util.Iterator[Scan] = {
+      val scan = new LocalScan {
+        override def readSchema: StructType = new StructType().add("result", IntegerType)
+        override def rows: Array[InternalRow] = Array(InternalRow(100))
+      }
+      Collections.singleton[Scan](scan).iterator()
+    }
+  }
+
+  override def listProcedures(namespace: Array[String]): Array[Identifier] = {
+    if (namespace.sameElements(Array("default")) ||
+        namespace.sameElements(Array("connector_ns", "child"))) {
+      Array(Identifier.of(namespace, "connector_proc"))
+    } else {
+      throw new NoSuchNamespaceException(namespace)
+    }
+  }
+
+  override def loadProcedure(ident: Identifier): UnboundProcedure = {
+    if (ident.name() == "connector_proc" && listProcedures(ident.namespace()).nonEmpty) {
+      connectorProcedure
+    } else {
+      null
+    }
   }
 }
 

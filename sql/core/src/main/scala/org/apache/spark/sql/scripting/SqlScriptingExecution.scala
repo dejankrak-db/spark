@@ -24,7 +24,7 @@ import org.apache.spark.sql.Row
 import org.apache.spark.sql.catalyst.SqlScriptingContextManager
 import org.apache.spark.sql.catalyst.analysis.ResolvedBoundSQLProcedure
 import org.apache.spark.sql.catalyst.catalog.VariableDefinition
-import org.apache.spark.sql.catalyst.expressions.Expression
+import org.apache.spark.sql.catalyst.expressions.{Expression, Literal}
 import org.apache.spark.sql.catalyst.plans.logical.{Call, CommandResult, CompoundBody, ExceptionHandlerType, LocalRelation, LogicalPlan}
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.classic.{DataFrame, SparkSession}
@@ -74,6 +74,7 @@ class SqlScriptingExecution(
   // result ordering with the calling execution.
   private var caller: Option[SqlScriptingExecution] = None
   private var lastResult: Option[(Seq[Row], StructType)] = None
+  private var completedProcedureValues: Seq[Literal] = Nil
 
   private def recordResult(rows: Seq[Row], schema: StructType): Unit = {
     lastResult = Some((rows, schema))
@@ -93,7 +94,7 @@ class SqlScriptingExecution(
   private[scripting] def initializeProcedureParameters(
       parameters: Seq[SQLStoredProcedureVariableDefinition]): Unit = {
     val scope = context.currentScope
-    parameters.foreach { parameter =>
+    val names = parameters.map { parameter =>
       val name = parameter.identifier.name()
       val normalized = if (session.sessionState.conf.caseSensitiveAnalysis) {
         name
@@ -103,6 +104,12 @@ class SqlScriptingExecution(
       val ident = Identifier.of(Array(scope.label), normalized)
       scope.variables.put(normalized,
         VariableDefinition(ident, parameter.defaultValueSQL, parameter.currentValue))
+      normalized
+    }
+    context.beforeScopeExit = Some { exitingScope =>
+      if (exitingScope eq scope) {
+        completedProcedureValues = names.map(name => scope.variables(name).currentValue)
+      }
     }
   }
 
@@ -247,7 +254,7 @@ class SqlScriptingExecution(
           withErrorHandling {
             val df = stmt.buildDataFrame(session)
             df.logicalPlan match {
-              case CommandResult(output, Call(_: ResolvedBoundSQLProcedure, _, _), _, _)
+              case CommandResult(output, Call(_: ResolvedBoundSQLProcedure, _, _, _), _, _)
                   if output.nonEmpty =>
                 return Some(df)
               case _: CommandResult => // pass
@@ -360,11 +367,12 @@ object SqlScriptingExecution {
   private[sql] def executeSqlProcedure(
       session: SparkSession,
       script: CompoundBody,
-      parameters: Seq[SQLStoredProcedureVariableDefinition]): LogicalPlan = {
+      parameters: Seq[SQLStoredProcedureVariableDefinition]): (LogicalPlan, Seq[Literal]) = {
     val sse = new SqlScriptingExecution(script, session, Map.empty)
     sse.caller = ActiveExecution.get().filter(_.session eq session)
     sse.initializeProcedureParameters(parameters)
-    execute(sse)
+    val result = execute(sse)
+    (result, sse.completedProcedureValues)
   }
 
   private def execute(sse: SqlScriptingExecution): LogicalPlan = {

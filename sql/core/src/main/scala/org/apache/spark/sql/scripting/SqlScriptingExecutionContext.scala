@@ -34,6 +34,7 @@ class SqlScriptingExecutionContext extends SqlScriptingExecutionContextExtension
   // List of frames that are currently active.
   private[scripting] val frames: ListBuffer[SqlScriptingExecutionFrame] = ListBuffer.empty
   private[scripting] var firstHandlerScopeLabel: Option[String] = None
+  private[scripting] var beforeScopeExit: Option[SqlScriptingExecutionScope => Unit] = None
 
   def enterScope(
       label: String,
@@ -47,6 +48,9 @@ class SqlScriptingExecutionContext extends SqlScriptingExecutionContextExtension
   def exitScope(label: String): Unit = {
     if (frames.isEmpty) {
       throw SparkException.internalError("Cannot exit scope: no frames.")
+    }
+    frames.last.scopes.findLast(_.label == label).foreach { scope =>
+      beforeScopeExit.foreach(_(scope))
     }
     frames.last.exitScope(label)
   }

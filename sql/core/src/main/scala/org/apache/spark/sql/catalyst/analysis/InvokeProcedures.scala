@@ -62,11 +62,11 @@ class InvokeProcedures(session: SparkSession) extends Rule[LogicalPlan] {
           invokeSQLProcedure(procedure, args, c)
         case ResolvedBoundProcedure(_, _, procedure) =>
           session.sessionState.optimizer.execute(c) match {
-            case Call(_: ResolvedBoundProcedure, args, _) => invoke(procedure, args, c)
+            case Call(_: ResolvedBoundProcedure, args, _, _) => invoke(procedure, args, c)
             case optimized =>
               // An operator introduced under CALL cannot be ignored during invocation.
               optimized match {
-                case Call(_, args, _) => checkFoldable(procedure, args)
+                case Call(_, args, _, _) => checkFoldable(procedure, args)
                 case _ =>
               }
               throw SparkException.internalError("Unexpected plan for optimized CALL statement")
@@ -156,7 +156,12 @@ class InvokeProcedures(session: SparkSession) extends Rule[LogicalPlan] {
       call: Call): LogicalPlan = {
     val procedure = SQLStoredProcedure.fromStoredProcedure(bound.procedure)
     checkFoldable(procedure.ident.funcName, bound.parameters, args)
-    val input = new GenericInternalRow(args.map(arg => ScalarProcedureArg(arg.eval())).toArray[Any])
+    if (args.size != call.scalarWritebackTargets.size) {
+      throw SparkException.internalError("Missing scalar writeback targets for SQL procedure")
+    }
+    val input = new GenericInternalRow(args.zip(call.scalarWritebackTargets).map {
+      case (arg, target) => ScalarProcedureArg(arg.eval(), target.map(_.variable))
+    }.toArray[Any])
     val relations = procedure.call(input).asScala.map(toRelation).toSeq
     relations match {
       case Nil =>

@@ -79,13 +79,13 @@ abstract class TypeCoercionBase extends TypeCoercionHelper {
    */
   object ProcedureArgumentCoercion extends Rule[LogicalPlan] {
     override def apply(plan: LogicalPlan): LogicalPlan = plan resolveOperators {
-      case c @ Call(ResolvedBoundProcedure(_, _, procedure), args, _) if c.resolved =>
+      case c @ Call(ResolvedBoundProcedure(_, _, procedure), args, _, _) if c.resolved =>
         val expectedDataTypes = procedure.parameters.map(_.dataType)
         val coercedArgs = args.zip(expectedDataTypes).map {
           case (arg, expectedType) => implicitCast(arg, expectedType).getOrElse(arg)
         }
         c.copy(args = coercedArgs)
-      case c @ Call(procedure: ResolvedBoundSQLProcedure, args, _) if c.resolved =>
+      case c @ Call(procedure: ResolvedBoundSQLProcedure, args, _, _) if c.resolved =>
         val coercedArgs = args.zip(procedure.parameters).map { case (arg, param) =>
           implicitCast(arg, param.dataType()).getOrElse(arg)
         }

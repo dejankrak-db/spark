@@ -25,9 +25,9 @@ import org.apache.spark.SparkException
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.{FunctionIdentifier, InternalRow, SQLProcedureCallContext}
 import org.apache.spark.sql.catalyst.analysis.{ScalarProcedureArg, SuppliedLocalScopeRegistry, SuppliedVariableRegistry}
-import org.apache.spark.sql.catalyst.catalog.StoredProcedure
-import org.apache.spark.sql.catalyst.expressions.{GenericInternalRow, Literal}
-import org.apache.spark.sql.catalyst.plans.logical.{CompoundBody, LocalRelation}
+import org.apache.spark.sql.catalyst.catalog.{ArgMode, InMode, StoredProcedure}
+import org.apache.spark.sql.catalyst.expressions.{Alias, GenericInternalRow, Literal}
+import org.apache.spark.sql.catalyst.plans.logical.{CompoundBody, LocalRelation, OneRowRelation, Project, SetVariable}
 import org.apache.spark.sql.connector.catalog.Identifier
 import org.apache.spark.sql.connector.catalog.procedures.{BoundProcedure, ProcedureParameter, UnboundProcedure}
 import org.apache.spark.sql.connector.read.{LocalScan, Scan}
@@ -47,7 +47,9 @@ case class SQLStoredProcedure(
     extends StoredProcedure with BoundProcedure with UnboundProcedure {
 
   override def copyWithNewName(name: FunctionIdentifier): SQLStoredProcedure = copy(ident = name)
-  override def returnType: StructType = StructType(Nil)
+  override lazy val returnType: StructType = StructType(inputParam.toSeq.flatMap(_.fields).filter {
+    field => ArgMode.extract(field) != InMode
+  })
   override def parameters(): Array[ProcedureParameter] = inputParameters.toArray
   override def isDeterministic: Boolean = deterministic.getOrElse(false)
   override def bind(inputType: StructType): BoundProcedure = this
@@ -61,13 +63,22 @@ case class SQLStoredProcedure(
     }
     val values = params.zipWithIndex.map { case (param, index) =>
       val arg = inputRow.values(index).asInstanceOf[ScalarProcedureArg]
+      if (param.mode() != ProcedureParameter.Mode.IN && arg.callerVariable.isEmpty) {
+        throw SparkException.internalError(
+          s"Missing resolved caller variable for output parameter ${param.name()}")
+      }
+      val value = if (param.mode() == ProcedureParameter.Mode.OUT) null else arg.value
       SQLStoredProcedureVariableDefinition(
         Identifier.of(Array(ident.funcName), param.name()), "NULL",
-        Literal(arg.value, param.dataType()), param.mode())
+        Literal(value, param.dataType()), param.mode())
     }.toSeq
-    val result = SQLProcedureCallContext.withCall(ident) {
-      val body = session.sessionState.sqlParser.parsePlan(codeLiteral) match {
-        case compound: CompoundBody => compound
+    val (result, outputValues) = SQLProcedureCallContext.withCall(ident) {
+      // The wrapper allows the body to have an optional top-level label.
+      val body = session.sessionState.sqlParser.parsePlan(s"BEGIN $codeLiteral; END") match {
+        case compound: CompoundBody => compound.collection match {
+          case Seq(body: CompoundBody) => body
+          case _ => throw SparkException.internalError("Expected a single SQL procedure body")
+        }
         case other => throw SparkException.internalError(
           s"Expected a SQL procedure body, but got ${other.nodeName}")
       }
@@ -78,6 +89,21 @@ case class SQLStoredProcedure(
             session.asInstanceOf[org.apache.spark.sql.classic.SparkSession], body, values)
         }
       }
+    }
+    if (outputValues.size != params.length) {
+      throw SparkException.internalError("SQL procedure parameters were not captured on completion")
+    }
+    val assignments = outputValues.zipWithIndex.flatMap { case (value, index) =>
+      val arg = inputRow.values(index).asInstanceOf[ScalarProcedureArg]
+      arg.callerVariable.map(variable => (variable, value))
+    }
+    if (assignments.nonEmpty) {
+      val output = assignments.zipWithIndex.map { case ((_, value), index) =>
+        Alias(value, s"procedure_output_$index")()
+      }
+      val plan = SetVariable(assignments.map(_._1), Project(output, OneRowRelation()))
+      org.apache.spark.sql.classic.Dataset.ofRows(
+        session.asInstanceOf[org.apache.spark.sql.classic.SparkSession], plan).collect()
     }
     result match {
       case relation: LocalRelation if relation.output.nonEmpty =>

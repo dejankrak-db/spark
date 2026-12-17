@@ -90,6 +90,21 @@ class SQLStoredProcedureSuite extends SharedSparkSession {
     }
   }
 
+  test("OUT procedure result columns have stable names") {
+    sql("DECLARE VARIABLE result_out INT DEFAULT 0")
+    try {
+      sql("CREATE PROCEDURE ddl_proc(OUT value INT) BEGIN SET value = 1; SELECT value + 1; END")
+      val first = sql("CALL ddl_proc(result_out)").schema
+      sql("SET VAR result_out = 42")
+      val second = sql("CALL ddl_proc(result_out)").schema
+      assert(first == second)
+      assert(first.fieldNames.toSeq == Seq("(value + 1)"))
+    } finally {
+      sql("DROP PROCEDURE IF EXISTS ddl_proc")
+      sql("DROP TEMPORARY VARIABLE IF EXISTS result_out")
+    }
+  }
+
   test("procedure result names do not expose session variable values") {
     sql("DECLARE VARIABLE result_var INT DEFAULT 1")
     try {
@@ -105,17 +120,66 @@ class SQLStoredProcedureSuite extends SharedSparkSession {
     }
   }
 
-  test("CALL rejects OUT and INOUT parameters") {
-    for (mode <- Seq("OUT", "INOUT")) {
-      try {
-        sql(s"CREATE PROCEDURE ddl_proc($mode value INT) BEGIN END")
-        checkError(
-          exception = intercept[AnalysisException] { sql("CALL ddl_proc(1)") },
-          condition = "SQL_PROCEDURE_UNSUPPORTED_PARAMETER_MODE",
-          parameters = Map("parameterName" -> "value", "mode" -> mode))
-      } finally {
-        sql("DROP PROCEDURE IF EXISTS ddl_proc")
-      }
+  test("unassigned OUT is null and INOUT starts from the caller") {
+    try {
+      sql("CREATE PROCEDURE ddl_proc(IN x INT, OUT y INT, OUT z INT, INOUT acc INT) " +
+        "BEGIN SET y = x * 2; SET acc = acc + y; END")
+      val definition = spark.sessionState.catalog.getProcedure(ident)
+      val executable = SQLStoredProcedure.fromStoredProcedure(definition)
+      assert(executable.returnType == definition.returnType)
+      assert(executable.returnType.fieldNames.toSeq == Seq("y", "z", "acc"))
+      checkAnswer(sql("""BEGIN
+          |  DECLARE y INT;
+          |  DECLARE z INT DEFAULT 10;
+          |  DECLARE acc INT DEFAULT 3;
+          |  CALL ddl_proc(2, y, z, acc);
+          |  SELECT y, z, acc;
+          |END""".stripMargin), Row(4, null, 7))
+    } finally {
+      sql("DROP PROCEDURE IF EXISTS ddl_proc")
+    }
+  }
+
+  test("OUT parameters with optional IN arguments") {
+    try {
+      sql("CREATE PROCEDURE ddl_proc(IN x INT, OUT z INT, IN y INT DEFAULT 3) " +
+        "BEGIN SET z = x + y; END")
+      checkAnswer(sql("""BEGIN
+          |  DECLARE result INT;
+          |  CALL ddl_proc(1, result, 2);
+          |  SELECT result;
+          |END""".stripMargin), Row(3))
+      checkAnswer(sql("""BEGIN
+          |  DECLARE result INT;
+          |  CALL ddl_proc(1, z => result);
+          |  SELECT result;
+          |END""".stripMargin), Row(4))
+    } finally {
+      sql("DROP PROCEDURE IF EXISTS ddl_proc")
+    }
+  }
+
+  test("nested procedures write OUT and INOUT through each caller") {
+    try {
+      sql("""CREATE PROCEDURE inner_proc(IN x INT, OUT y INT, INOUT z INT) BEGIN
+          |  SET y = x * 2;
+          |  SET z = z + y;
+          |END""".stripMargin)
+      sql("""CREATE PROCEDURE ddl_proc(IN x INT, OUT y INT, INOUT z INT) BEGIN
+          |  CALL inner_proc(x, y, z);
+          |  SET y = y + 1;
+          |  CALL inner_proc(x + 1, y, z);
+          |END""".stripMargin)
+      checkAnswer(sql("""BEGIN
+          |  DECLARE a INT DEFAULT 4;
+          |  DECLARE b INT;
+          |  DECLARE acc INT DEFAULT 10;
+          |  CALL ddl_proc(a, b, acc);
+          |  SELECT a, b, acc;
+          |END""".stripMargin), Row(4, 10, 28))
+    } finally {
+      sql("DROP PROCEDURE IF EXISTS ddl_proc")
+      sql("DROP PROCEDURE IF EXISTS inner_proc")
     }
   }
 

@@ -52,6 +52,23 @@ class ProcedureParserSuite extends AnalysisTest {
   private def bodyStatements(plan: CreateProcedure): Seq[SingleStatement] =
     parsedBody(plan).collection.collect { case s: SingleStatement => s }
 
+  test("SHOW CREATE and DESCRIBE PROCEDURE") {
+    val unqualified = parsePlan("SHOW CREATE PROCEDURE proc")
+      .asInstanceOf[ShowCreateProcedureCommand]
+    assert(unqualified.child ==
+      org.apache.spark.sql.catalyst.analysis.UnresolvedProcedure(Seq("proc")))
+    val show = parsePlan("SHOW CREATE PROCEDURE catalog.schema.proc")
+      .asInstanceOf[ShowCreateProcedureCommand]
+    assert(show.child ==
+      org.apache.spark.sql.catalyst.analysis.UnresolvedProcedure(
+        Seq("catalog", "schema", "proc")))
+    val describe = parsePlan("DESCRIBE PROCEDURE EXTENDED schema.proc")
+      .asInstanceOf[DescribeProcedureCommand]
+    assert(describe.isExtended)
+    intercept("SHOW CREATE PROCEDURE")
+    intercept("SHOW PROCEDURES LIKE 'p*'")
+  }
+
   test("basic CREATE PROCEDURE") {
     val plan = parseProcedure("CREATE PROCEDURE p() BEGIN SELECT 1; END")
     assert(plan.child == UnresolvedIdentifier(Seq("p")))

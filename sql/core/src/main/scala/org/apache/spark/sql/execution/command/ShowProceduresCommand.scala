@@ -18,10 +18,12 @@
 package org.apache.spark.sql.execution.command
 
 import org.apache.spark.sql.{Row, SparkSession}
-import org.apache.spark.sql.catalyst.analysis.ResolvedNamespace
+import org.apache.spark.sql.catalyst.analysis.{NoSuchNamespaceException, ResolvedNamespace}
 import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference}
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
+import org.apache.spark.sql.connector.catalog.{CatalogV2Util, Identifier, ProcedureCatalog}
 import org.apache.spark.sql.connector.catalog.CatalogV2Implicits._
+import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.types.{ArrayType, StringType}
 
 /**
@@ -44,10 +46,39 @@ case class ShowProceduresCommand(
   override def run(sparkSession: SparkSession): Seq[Row] = {
     child match {
       case ResolvedNamespace(catalog, ns, _) =>
-        val procedureCatalog = catalog.asProcedureCatalog
-        val procedures = procedureCatalog.listProcedures(ns.toArray)
+        val isSession = CatalogV2Util.isSessionCatalog(catalog)
+        val sessionCatalog = sparkSession.sessionState.catalog
+        val connectorProcedures = catalog match {
+          case pc: ProcedureCatalog =>
+            try {
+              pc.listProcedures(ns.toArray).toSeq
+            } catch {
+              case _: NoSuchNamespaceException
+                  if isSession && ns.length == 1 && sessionCatalog.databaseExists(ns.head) =>
+                Seq.empty
+            }
+          case _ if isSession => Seq.empty
+          case _ => catalog.asProcedureCatalog.listProcedures(ns.toArray).toSeq
+        }
+        val sqlProcedures = if (!isSession) {
+          Seq.empty
+        } else if (ns.length != 1) {
+          if (!catalog.isInstanceOf[ProcedureCatalog]) {
+            throw QueryCompilationErrors.noSuchNamespaceError((catalog.name +: ns).toArray)
+          }
+          Seq.empty
+        } else if (catalog.isInstanceOf[ProcedureCatalog] &&
+            !sessionCatalog.databaseExists(ns.head)) {
+          Seq.empty
+        } else {
+          sessionCatalog.listProcedureNames(ns.head, "*")
+            .map(p => Identifier.of(Array(ns.head), p.funcName))
+        }
+        val procedures = (connectorProcedures ++ sqlProcedures).groupBy { p =>
+          (Option(p.namespace()).map(_.toSeq), p.name())
+        }.values.map(_.head).toSeq.sortBy(_.name())
 
-        procedures.toSeq.map{ p =>
+        procedures.map { p =>
           val schema = if (p.namespace() != null && p.namespace().nonEmpty) {
             p.namespace().last
           } else {

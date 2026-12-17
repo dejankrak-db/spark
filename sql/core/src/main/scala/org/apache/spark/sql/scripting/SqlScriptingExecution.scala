@@ -17,14 +17,21 @@
 
 package org.apache.spark.sql.scripting
 
+import java.util.Locale
+
 import org.apache.spark.SparkThrowable
 import org.apache.spark.sql.Row
 import org.apache.spark.sql.catalyst.SqlScriptingContextManager
+import org.apache.spark.sql.catalyst.analysis.ResolvedBoundSQLProcedure
+import org.apache.spark.sql.catalyst.catalog.VariableDefinition
 import org.apache.spark.sql.catalyst.expressions.Expression
-import org.apache.spark.sql.catalyst.plans.logical.{CommandResult, CompoundBody, ExceptionHandlerType, LocalRelation, LogicalPlan}
+import org.apache.spark.sql.catalyst.plans.logical.{Call, CommandResult, CompoundBody, ExceptionHandlerType, LocalRelation, LogicalPlan}
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.classic.{DataFrame, SparkSession}
+import org.apache.spark.sql.connector.catalog.Identifier
+import org.apache.spark.sql.execution.command.SQLStoredProcedureVariableDefinition
 import org.apache.spark.sql.types.StructType
+import org.apache.spark.util.LexicalThreadLocal
 
 /**
  * SQL scripting executor - executes script and returns result statements.
@@ -40,7 +47,7 @@ import org.apache.spark.sql.types.StructType
  */
 class SqlScriptingExecution(
     sqlScript: CompoundBody,
-    session: SparkSession,
+    private val session: SparkSession,
     args: Map[String, Expression]) {
 
   private val interpreter = SqlScriptingInterpreter(session)
@@ -63,12 +70,50 @@ class SqlScriptingExecution(
   private val contextManager = new SqlScriptingContextManagerImpl(context)
   private val contextManagerHandle = SqlScriptingContextManager.create(contextManager)
 
+  // Nested procedures use a separate local-variable context but share handler visibility and
+  // result ordering with the calling execution.
+  private var caller: Option[SqlScriptingExecution] = None
+  private var lastResult: Option[(Seq[Row], StructType)] = None
+
+  private def recordResult(rows: Seq[Row], schema: StructType): Unit = {
+    lastResult = Some((rows, schema))
+    caller.foreach(_.recordResult(rows, schema))
+  }
+
+  private def hasHandler(condition: String, sqlState: String): Boolean = {
+    val saved = context.firstHandlerScopeLabel
+    val found = try {
+      context.findHandler(condition, sqlState).isDefined
+    } finally {
+      context.firstHandlerScopeLabel = saved
+    }
+    found || caller.exists(_.hasHandler(condition, sqlState))
+  }
+
+  private[scripting] def initializeProcedureParameters(
+      parameters: Seq[SQLStoredProcedureVariableDefinition]): Unit = {
+    val scope = context.currentScope
+    parameters.foreach { parameter =>
+      val name = parameter.identifier.name()
+      val normalized = if (session.sessionState.conf.caseSensitiveAnalysis) {
+        name
+      } else {
+        name.toLowerCase(Locale.ROOT)
+      }
+      val ident = Identifier.of(Array(scope.label), normalized)
+      scope.variables.put(normalized,
+        VariableDefinition(ident, parameter.defaultValueSQL, parameter.currentValue))
+    }
+  }
+
   /**
    * Handles scripting context creation/access/deletion. Calls to execution API must be wrapped
    * with this method.
    */
   def withContextManager[R](f: => R): R = {
-    contextManagerHandle.runWith(f)
+    SqlScriptingExecution.withActiveExecution(this) {
+      contextManagerHandle.runWith(f)
+    }
   }
 
   /**
@@ -202,6 +247,9 @@ class SqlScriptingExecution(
           withErrorHandling {
             val df = stmt.buildDataFrame(session)
             df.logicalPlan match {
+              case CommandResult(output, Call(_: ResolvedBoundSQLProcedure, _, _), _, _)
+                  if output.nonEmpty =>
+                return Some(df)
               case _: CommandResult => // pass
               case _ => return Some(df) // If the statement is a result, return it to the caller.
             }
@@ -261,8 +309,8 @@ class SqlScriptingExecution(
         val sqlState = e.getSqlState
         val isCompletionCondition = sqlState != null && sqlState.startsWith("02")
 
-        if (!isCompletionCondition) {
-          // Exception condition - resignal (throw)
+        if (!isCompletionCondition || caller.exists(_.hasHandler(e.getCondition, sqlState))) {
+          // Propagate completion conditions when a caller has a matching handler.
           throw e.asInstanceOf[Throwable]
         }
         // Otherwise: Completion condition (no data) - continue execution without throwing
@@ -284,6 +332,16 @@ class SqlScriptingExecution(
 
 object SqlScriptingExecution {
 
+  private object ActiveExecution extends LexicalThreadLocal[SqlScriptingExecution] {
+    def withExecution[T](execution: SqlScriptingExecution)(f: => T): T = {
+      createHandle(Some(execution)).runWith(f)
+    }
+  }
+
+  private def withActiveExecution[T](execution: SqlScriptingExecution)(f: => T): T = {
+    ActiveExecution.withExecution(execution)(f)
+  }
+
   /**
    * Executes given script and return the result of the last statement.
    * If script contains no queries, an empty `DataFrame` is returned.
@@ -296,34 +354,35 @@ object SqlScriptingExecution {
       session: SparkSession,
       script: CompoundBody,
       args: Map[String, Expression] = Map.empty): LogicalPlan = {
-    val sse = new SqlScriptingExecution(script, session, args)
-    sse.withContextManager {
-      var result: Option[Seq[Row]] = None
+    execute(new SqlScriptingExecution(script, session, args))
+  }
 
-      // We must execute returned df before calling sse.getNextResult again because sse.hasNext
-      // advances the script execution and executes all statements until the next result. We must
-      // collect results immediately to maintain execution order.
-      // This ensures we respect the contract of SqlScriptingExecution API.
+  private[sql] def executeSqlProcedure(
+      session: SparkSession,
+      script: CompoundBody,
+      parameters: Seq[SQLStoredProcedureVariableDefinition]): LogicalPlan = {
+    val sse = new SqlScriptingExecution(script, session, Map.empty)
+    sse.caller = ActiveExecution.get().filter(_.session eq session)
+    sse.initializeProcedureParameters(parameters)
+    execute(sse)
+  }
+
+  private def execute(sse: SqlScriptingExecution): LogicalPlan = {
+    sse.withContextManager {
+      // Collect each result before advancing. A nested procedure records its results in its
+      // caller as they are produced, including when a later statement throws an exception.
       var df: Option[DataFrame] = sse.getNextResult
-      var resultSchema: Option[StructType] = None
       while (df.isDefined) {
         sse.withErrorHandling {
-          // Collect results from the current DataFrame.
-          result = Some(df.get.collect().toSeq)
-          resultSchema = Some(df.get.schema)
+          sse.recordResult(df.get.collect().toSeq, df.get.schema)
         }
         df = sse.getNextResult
       }
 
-      if (result.isEmpty) {
-        // Return empty LocalRelation.
-        LocalRelation.fromExternalRows(Seq.empty, Seq.empty)
-      } else {
-        // If `result` is defined, then `resultSchema` must be defined as well.
-        assert(resultSchema.isDefined)
-
-        val attributes = DataTypeUtils.toAttributes(resultSchema.get)
-        LocalRelation.fromExternalRows(attributes, result.get)
+      sse.lastResult match {
+        case None => LocalRelation.fromExternalRows(Seq.empty, Seq.empty)
+        case Some((rows, schema)) =>
+          LocalRelation.fromExternalRows(DataTypeUtils.toAttributes(schema), rows)
       }
     }
   }

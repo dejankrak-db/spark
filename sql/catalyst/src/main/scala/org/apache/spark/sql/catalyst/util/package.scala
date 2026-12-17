@@ -98,6 +98,9 @@ package object util extends Logging {
       } else {
         PrettyAttribute(sql)
       }
+    // Procedure results must not embed generated scope identifiers or variable values in names.
+    case v: VariableReference if SQLProcedureCallContext.get().isDefined =>
+      PrettyAttribute(v.originalNameParts.map(quoteIfNeeded).mkString("."), v.dataType)
     case a: Attribute => new PrettyAttribute(a)
     case Literal(s: UTF8String, StringType) => PrettyAttribute(s.toString, StringType)
     case Literal(v, t: NumericType) if v != null => PrettyAttribute(v.toString, t)

@@ -36,6 +36,43 @@ ShowCreateProcedureCommand [createproc_stmt#x]
 
 
 -- !query
+CALL p(3)
+-- !query analysis
+CommandResult [(a + b)#x], LocalTableScan [(a + b)#x], [[5]]
+   +- Call spark_catalog.default.p(3, 2)
+      +- ResolvedBoundSQLProcedure spark_catalog.default.p
+
+
+-- !query
+CALL p(b => 4, a => 2)
+-- !query analysis
+CommandResult [(a + b)#x], LocalTableScan [(a + b)#x], [[6]]
+   +- Call spark_catalog.default.p(2, 4)
+      +- ResolvedBoundSQLProcedure spark_catalog.default.p
+
+
+-- !query
+CALL p()
+-- !query analysis
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "REQUIRED_PARAMETER_NOT_FOUND",
+  "sqlState" : "4274K",
+  "messageParameters" : {
+    "index" : "0",
+    "parameterName" : "`a`",
+    "routineName" : "`spark_catalog`.`default`.`p`"
+  }
+}
+
+
+-- !query
+BEGIN CALL p(3); END
+-- !query analysis
+LocalRelation [(a + b)#x]
+
+
+-- !query
 CREATE PROCEDURE p() BEGIN END
 -- !query analysis
 org.apache.spark.sql.catalyst.analysis.FunctionAlreadyExistsException

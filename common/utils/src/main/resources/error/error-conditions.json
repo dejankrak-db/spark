@@ -8406,11 +8406,23 @@
     ],
     "sqlState" : "42K0I"
   },
+  "SQL_PROCEDURE_UNSUPPORTED_PARAMETER_MODE" : {
+    "message" : [
+      "SQL procedure parameter <parameterName> has mode <mode>. Only IN parameters are supported."
+    ],
+    "sqlState" : "0A000"
+  },
   "SQL_SCRIPT_IN_EXECUTE_IMMEDIATE" : {
     "message" : [
       "SQL Scripts in EXECUTE IMMEDIATE commands are not allowed. Please ensure that the SQL query provided (<sqlString>) is not SQL Script. Make sure the sql_string is a well-formed SQL statement and does not contain BEGIN and END."
     ],
     "sqlState" : "07501"
+  },
+  "SQL_STORED_PROCEDURES_NESTED_CALLS_LIMIT_EXCEEDED" : {
+    "message" : [
+      "Maximum number of nested procedure calls has been exceeded with procedure <procedureName>. The maximum allowed number of nested procedure calls is <limit>."
+    ],
+    "sqlState" : "54000"
   },
   "STAGE_MATERIALIZATION_MULTIPLE_FAILURES" : {
     "message" : [

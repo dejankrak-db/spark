@@ -78,6 +78,47 @@ class SQLStoredProcedureSuite extends SharedSparkSession {
     }
   }
 
+  test("unnamed procedure result columns have stable names") {
+    try {
+      sql("CREATE PROCEDURE ddl_proc(a INT) BEGIN SELECT a + 1; END")
+      val first = sql("CALL ddl_proc(1)").schema
+      val second = sql("CALL ddl_proc(2)").schema
+      assert(first == second)
+      assert(first.fieldNames.toSeq == Seq("(a + 1)"))
+    } finally {
+      sql("DROP PROCEDURE IF EXISTS ddl_proc")
+    }
+  }
+
+  test("procedure result names do not expose session variable values") {
+    sql("DECLARE VARIABLE result_var INT DEFAULT 1")
+    try {
+      sql("CREATE PROCEDURE ddl_proc() BEGIN SELECT result_var + 1; END")
+      val first = sql("CALL ddl_proc()").schema
+      sql("SET VAR result_var = 2")
+      val second = sql("CALL ddl_proc()").schema
+      assert(first == second)
+      assert(first.fieldNames.toSeq == Seq("(result_var + 1)"))
+    } finally {
+      sql("DROP PROCEDURE IF EXISTS ddl_proc")
+      sql("DROP TEMPORARY VARIABLE IF EXISTS result_var")
+    }
+  }
+
+  test("CALL rejects OUT and INOUT parameters") {
+    for (mode <- Seq("OUT", "INOUT")) {
+      try {
+        sql(s"CREATE PROCEDURE ddl_proc($mode value INT) BEGIN END")
+        checkError(
+          exception = intercept[AnalysisException] { sql("CALL ddl_proc(1)") },
+          condition = "SQL_PROCEDURE_UNSUPPORTED_PARAMETER_MODE",
+          parameters = Map("parameterName" -> "value", "mode" -> mode))
+      } finally {
+        sql("DROP PROCEDURE IF EXISTS ddl_proc")
+      }
+    }
+  }
+
   test("an empty compound body is a valid routine") {
     try {
       sql("CREATE PROCEDURE ddl_proc() LANGUAGE SQL SQL SECURITY INVOKER AS BEGIN END")

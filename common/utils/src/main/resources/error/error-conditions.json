@@ -8412,6 +8412,12 @@
     ],
     "sqlState" : "07501"
   },
+  "SQL_STORED_PROCEDURES_NESTED_CALLS_LIMIT_EXCEEDED" : {
+    "message" : [
+      "Maximum number of nested procedure calls has been exceeded with procedure <procedureName>. The maximum allowed number of nested procedure calls is <limit>."
+    ],
+    "sqlState" : "54000"
+  },
   "STAGE_MATERIALIZATION_MULTIPLE_FAILURES" : {
     "message" : [
       "Multiple failures (<failureCount>) in stage materialization: <failureDetails>"

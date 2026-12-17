@@ -24,7 +24,7 @@ import scala.collection.mutable
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.{InternalRow, SqlScriptingContextManager}
 import org.apache.spark.sql.catalyst.analysis.{FakeLocalCatalog, ResolvedIdentifier}
-import org.apache.spark.sql.catalyst.catalog.VariableDefinition
+import org.apache.spark.sql.catalyst.catalog.{VariableDefinition, VariableDefinitionBase}
 import org.apache.spark.sql.catalyst.expressions.{Attribute, ExpressionsEvaluator, Literal}
 import org.apache.spark.sql.catalyst.plans.logical.DefaultValueExpression
 import org.apache.spark.sql.connector.catalog.Identifier
@@ -98,7 +98,7 @@ case class CreateVariableExec(
 
     variableTuples.foreach(variable => {
       val nameParts: Seq[String] = variable._1
-      val varDef: VariableDefinition = variable._2
+      val varDef: VariableDefinitionBase = variable._2
       variableManager.create(nameParts, varDef, replace)
     })
 

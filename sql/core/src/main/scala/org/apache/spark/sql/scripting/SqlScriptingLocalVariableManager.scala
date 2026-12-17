@@ -20,7 +20,7 @@ package org.apache.spark.sql.scripting
 import org.apache.spark.SparkException
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.analysis.{FakeLocalCatalog, ResolvedIdentifier}
-import org.apache.spark.sql.catalyst.catalog.{VariableDefinition, VariableManager}
+import org.apache.spark.sql.catalyst.catalog.{VariableDefinitionBase, VariableManager}
 import org.apache.spark.sql.catalyst.trees.Origin
 import org.apache.spark.sql.connector.catalog.Identifier
 import org.apache.spark.sql.errors.DataTypeErrorsBase
@@ -34,7 +34,7 @@ class SqlScriptingLocalVariableManager(context: SqlScriptingExecutionContext)
 
   override def create(
       nameParts: Seq[String],
-      varDef: VariableDefinition,
+      varDef: VariableDefinitionBase,
       overrideIfExists: Boolean): Unit = {
     val name = nameParts.last
 
@@ -50,7 +50,7 @@ class SqlScriptingLocalVariableManager(context: SqlScriptingExecutionContext)
 
   override def set(
       nameParts: Seq[String],
-      varDef: VariableDefinition,
+      varDef: VariableDefinitionBase,
       origin: Origin): Unit = {
     val scope = findScopeOfVariable(nameParts)
       .getOrElse(
@@ -65,7 +65,7 @@ class SqlScriptingLocalVariableManager(context: SqlScriptingExecutionContext)
     scope.variables.put(nameParts.last, varDef)
   }
 
-  override def get(nameParts: Seq[String]): Option[VariableDefinition] = {
+  override def get(nameParts: Seq[String]): Option[VariableDefinitionBase] = {
     findScopeOfVariable(nameParts).flatMap(_.variables.get(nameParts.last))
   }
 
